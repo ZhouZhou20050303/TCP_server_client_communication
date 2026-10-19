@@ -1,72 +1,167 @@
 #include "tcp.h"
+#include <deque>
 #include <iostream>
+#include <memory>
+#include <thread>
 
 using namespace std;
 
-// 由 main() 调用；客户端主动连接服务器，再根据用户输入发送消息。
-int runClient()
+namespace
 {
-    // 1. io_context 为 Asio 对象提供运行环境，必须比 socket 活得更久。
-    // 所以先创建 context，再创建 connection。这里全用同步接口，无须调用 run()。
-    asio::io_context context;
-    asio::ip::tcp::socket connection(context);
-    asio::error_code error;
-
-    // 2. endpoint 保存 IP 和端口；make_address() 把 IP 字符串转成地址对象。
-    // 端口直接填 9000，字节序转换由 Asio 内部处理。
-    asio::ip::tcp::endpoint address(asio::ip::make_address(SERVER_IP), SERVER_PORT);
-
-    // 3. connect() 主动发起连接，所以应先在另一个终端启动服务器。
-    cout << "正在连接服务器……" << endl;
-    // connect() 会在需要时打开底层 socket，并尝试连接到 address。
-    connection.connect(address, error);
-    if (error)
+    struct ClientConnection
     {
-        cout << "连接失败，请先在另一个窗口启动服务器。" << endl;
-        cout << "错误码：" << error.value() << endl;
-        return 1;
+        asio::ip::tcp::socket socket;
+        asio::streambuf receiveBuffer;
+        deque<string> pendingMessages; // 排队发送，避免同一个 socket 上同时启动多次写入。
+        bool connected = false;
+
+        explicit ClientConnection(asio::io_context& context)
+            : socket(context), receiveBuffer(MAX_RECEIVE_BYTES + 1)
+        {
+        }
+    };
+
+    struct ClientState
+    {
+        asio::io_context context;
+        shared_ptr<ClientConnection> current;
+    };
+
+    void sendNextMessage(ClientState& client, shared_ptr<ClientConnection> connection);
+
+    void disconnect(ClientState& client, shared_ptr<ClientConnection> connection,
+                    const string& reason)
+    {
+        // 旧连接被取消后，回调可能稍晚执行；不能让它影响新连接。
+        if (client.current != connection)
+            return;
+
+        closeConnection(connection->socket);
+        client.current.reset();
+        printLine(reason);
+        if (!connection->pendingMessages.empty())
+            printLine("尚未完成的消息不自动重发，请确认后重新输入。");
+        printLine("客户端继续运行：输入消息重试连接，输入 /quit 退出。");
     }
 
-    cout << "连接成功！输入文字后按回车，输入 quit 退出。" << endl;
-
-    // 4. 每次先发送用户输入，再等待服务器回复。
-    while (true)
+    void receiveReply(ClientState& client, shared_ptr<ClientConnection> connection)
     {
-        cout << "请输入：" << endl;
-        string message;
-        if (!getline(cin, message))
+        receiveLine(connection->socket, connection->receiveBuffer,
+            [&client, connection](asio::error_code error, string reply)
+            {
+                if (client.current != connection)
+                    return;
+                if (error)
+                {
+                    disconnect(client, connection, "服务器连接已断开。");
+                    return;
+                }
+                printLine("服务器回复：" + reply);
+                receiveReply(client, connection); // 持续接收回复，不占用键盘输入线程。
+            });
+    }
+
+    void sendNextMessage(ClientState& client, shared_ptr<ClientConnection> connection)
+    {
+        sendLine(connection->socket, connection->pendingMessages.front(),
+            [&client, connection](asio::error_code error)
+            {
+                if (client.current != connection)
+                    return;
+                if (error)
+                {
+                    disconnect(client, connection, "发送失败，服务器可能已关闭。");
+                    return;
+                }
+                connection->pendingMessages.pop_front();
+                if (!connection->pendingMessages.empty())
+                    sendNextMessage(client, connection);
+            });
+    }
+
+    void connectToServer(ClientState& client, shared_ptr<ClientConnection> connection)
+    {
+        client.current = connection;
+        printLine("正在连接服务器……");
+        asio::ip::tcp::endpoint address(asio::ip::make_address(SERVER_IP), SERVER_PORT);
+        // 异步连接：服务器没启动，或者连接正在等待时，也不会阻塞用户输入。
+        connection->socket.async_connect(address,
+            [&client, connection](asio::error_code error)
+            {
+                if (client.current != connection)
+                    return;
+                if (error)
+                {
+                    disconnect(client, connection, "连接失败：服务器未启动或不可用，当前无法传输。");
+                    return;
+                }
+                connection->connected = true;
+                printLine("连接成功！可以发送消息。");
+                receiveReply(client, connection);
+                if (!connection->pendingMessages.empty())
+                    sendNextMessage(client, connection);
+            });
+    }
+
+    void submitMessage(ClientState& client, const string& message)
+    {
+        if (!client.current)
         {
-            break; // 输入结束时退出，不再继续等待。
+            // 失败的旧连接不复用；新消息会尝试建立新连接。
+            auto connection = make_shared<ClientConnection>(client.context);
+            connection->pendingMessages.push_back(message);
+            connectToServer(client, connection);
+            return;
         }
 
-        // size() 统计字节数，一个中文字符通常占多个 UTF-8 字节。
+        auto connection = client.current;
+        if (connection->pendingMessages.size() >= MAX_PENDING_MESSAGES)
+        {
+            printLine("待发送消息较多，本条未加入队列，请稍后重新输入。");
+            return;
+        }
+        connection->pendingMessages.push_back(message);
+        if (connection->connected && connection->pendingMessages.size() == 1)
+            sendNextMessage(client, connection);
+    }
+}
+
+int runClient()
+{
+    ClientState client;
+    // 即使暂时没有连接或网络任务，也让网络线程等待以后提交的输入任务。
+    auto work = asio::make_work_guard(client.context);
+    connectToServer(client, make_shared<ClientConnection>(client.context));
+    thread networkThread([&client] { client.context.run(); });
+
+    printLine("客户端已启动：随时输入文字，输入 /quit 退出。");
+    printLine("服务器未启动时会提示连接失败；启动服务器后再次输入消息即可重试。");
+    string message;
+    while (getline(cin, message))
+    {
+        // /quit 是当前窗口的控制命令，不发送给服务器。
+        if (message == "/quit")
+            break;
         if (message.size() > MAX_MESSAGE_BYTES)
         {
-            cout << "消息太长，请输入 " << MAX_MESSAGE_BYTES
-                 << " 字节以内的文字。" << endl;
+            printLine("消息太长，请输入 " + to_string(MAX_MESSAGE_BYTES) + " 字节以内的文字。");
             continue;
         }
 
-        if (!sendLine(connection, message))
-        {
-            break;
-        }
-
-        string reply;
-        if (!receiveLine(connection, reply))
-        {
-            cout << "服务器连接已结束。" << endl;
-            break;
-        }
-
-        cout << "服务器回复：" << reply << endl;
-        if (message == "quit")
-        {
-            break; // 读到服务器的告别消息后再退出。
-        }
+        // 按值捕获 message，防止下一次 getline 覆盖尚未发送的内容。
+        // 网络状态只由网络线程访问，因此不用给连接和队列再加锁。
+        asio::post(client.context, [&client, message] { submitMessage(client, message); });
     }
 
-    // 5. 返回 main()。connection 是局部对象，离开函数时会析构并自动关闭连接。
-    // 即使前面提前 return，这个自动清理过程也会发生。
+    asio::post(client.context, [&client]
+        {
+            if (client.current)
+            {
+                closeConnection(client.current->socket);
+            }
+            client.context.stop();
+        });
+    networkThread.join();
+    printLine("客户端已关闭。");
     return 0;
 }

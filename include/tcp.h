@@ -1,34 +1,37 @@
-// 这两行和最后的 #endif 避免同一个头文件被重复包含。
 #ifndef TCP_H
 #define TCP_H
 
-// 使用独立版 Asio，不需要另外安装 Boost。
-// Asio 的头文件放在 third_party/asio/include，VS Code 已配置好查找路径。
 #define ASIO_STANDALONE
 #include <asio.hpp>
+#include <functional>
 #include <string>
 
-// 两端共用的设置放在这里，修改时只需要改一处。
-// 127.0.0.1 是本机回环地址，9000 是服务器监听的端口。
 const char SERVER_IP[] = "127.0.0.1";
 const int SERVER_PORT = 9000;
 const int MAX_MESSAGE_BYTES = 1000;
+const int MAX_RECEIVE_BYTES = 4096;
+const int MAX_PENDING_MESSAGES = 64;
 
-// 启动服务器：等待一个客户端连接，接收文字并回复。
-// 返回 0 表示正常结束，返回 1 表示启动失败。
+// 正常运行时在各自控制台输入 /quit 退出。客户端退出不会结束服务器。
 int runServer();
+int runClient();
 
-// 启动客户端：连接服务器，让用户输入文字并显示回复。
-int runClient(); 
+// 异步操作启动后立即返回，完成时 Asio 才调用下面这种“回调函数”。
+// 因此等待连接、发送或接收时，控制台仍然可以读取用户输入。
+using SendHandler = std::function<void(asio::error_code)>;
+using ReceiveHandler = std::function<void(asio::error_code, std::string)>;
 
-// 发送一行文字，成功返回 true，失败返回 false。
-// asio::ip::tcp::socket 是 Asio 提供的 TCP 套接字类，负责管理实际连接。
-// connection 用引用传递：两个函数操作的是同一个连接，不复制 socket。
-// const string& 表示只读取传入的字符串，避免复制一份。
-bool sendLine(asio::ip::tcp::socket& connection, const std::string& text);
+// 同一个连接同一时刻只启动一次发送、一次接收；两者可以同时进行。
+void sendLine(asio::ip::tcp::socket& connection, const std::string& text,
+              SendHandler onSent);
+// 接收缓冲区属于对应的连接，保存一次读取后多出来的、不属于本行的数据。
+void receiveLine(asio::ip::tcp::socket& connection, asio::streambuf& receiveBuffer,
+                 ReceiveHandler onReceived);
 
-// 接收一行文字，并通过引用参数 text 把内容交给调用者。
-// 收到完整一行返回 true，断线或接收失败返回 false。
-bool receiveLine(asio::ip::tcp::socket& connection, std::string& text);
+// 主线程和网络线程都可能输出，用这个函数避免两条日志交错在一起。
+void printLine(const std::string& text);
+
+// 先通知系统停止收发，再释放 socket；已断开或尚未连接时也可以调用。
+void closeConnection(asio::ip::tcp::socket& connection);
 
 #endif

@@ -1,103 +1,143 @@
 #include "tcp.h"
 #include <iostream>
+#include <map>
+#include <memory>
+#include <thread>
 
 using namespace std;
 
-// 由 main() 调用；本函数负责一次完整的服务器通信过程。
+// 匿名命名空间中的名字只在当前 CPP 中使用。
+namespace
+{
+    // 每个客户端有自己的连接、接收缓冲区和编号，彼此不会混用数据。
+    struct ServerConnection
+    {
+        asio::ip::tcp::socket socket;
+        asio::streambuf receiveBuffer;
+        int number;
+
+        ServerConnection(asio::io_context& context, int clientNumber)
+            : socket(context), receiveBuffer(MAX_RECEIVE_BYTES + 1), number(clientNumber)
+        {
+        }
+    };
+
+    struct ServerState
+    {
+        // 声明顺序决定析构顺序：context 最先创建、最后销毁。
+        asio::io_context context;
+        asio::ip::tcp::acceptor listener{context};
+        map<int, shared_ptr<ServerConnection>> clients;
+        int nextNumber = 1;
+    };
+
+    void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client);
+
+    void removeClient(ServerState& server, shared_ptr<ServerConnection> client)
+    {
+        closeConnection(client->socket);
+        server.clients.erase(client->number);
+        printLine("客户端 " + to_string(client->number) + " 已断开，服务器继续接收其他连接。");
+    }
+
+    void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
+    {
+        // 捕获 shared_ptr：即使客户端从 clients 表中移除，回调结束前对象仍然存在。
+        receiveLine(client->socket, client->receiveBuffer,
+            [&server, client](asio::error_code error, string message)
+            {
+                if (error)
+                {
+                    if (error == asio::error::not_found)
+                        printLine("客户端消息超过接收上限，关闭该连接。");
+                    removeClient(server, client);
+                    return;
+                }
+
+                printLine("客户端 " + to_string(client->number) + " 说：" + message);
+                string reply = message.size() > MAX_MESSAGE_BYTES
+                    ? "消息太长，请缩短后再发送。" : "收到：" + message;
+
+                // 先回复这一条，再接收下一条，保证同一连接的发送不会重叠。
+                // 别的客户端不需要等待这个客户端的读写完成。
+                sendLine(client->socket, reply,
+                    [&server, client](asio::error_code sendError)
+                    {
+                        if (sendError)
+                            removeClient(server, client);
+                        else
+                            receiveFromClient(server, client);
+                    });
+            });
+    }
+
+    void acceptNextClient(ServerState& server)
+    {
+        auto client = make_shared<ServerConnection>(server.context, server.nextNumber++);
+        server.listener.async_accept(client->socket,
+            [&server, client](asio::error_code error)
+            {
+                if (!error)
+                {
+                    server.clients[client->number] = client;
+                    printLine("客户端 " + to_string(client->number) + " 已连接！");
+                    receiveFromClient(server, client);
+                }
+                else if (error != asio::error::operation_aborted)
+                {
+                    printLine("接受连接失败，错误码：" + to_string(error.value()));
+                }
+
+                // 不关闭监听器：每接待一个客户端，都继续等待下一个。
+                if (server.listener.is_open())
+                    acceptNextClient(server);
+            });
+    }
+}
+
 int runServer()
 {
-    // 1. io_context 提供 Asio 运行环境；本版使用同步接口，无须调用 run()。
-    asio::io_context context;
+    ServerState server;
+    asio::ip::tcp::endpoint address(asio::ip::make_address(SERVER_IP), SERVER_PORT);
     asio::error_code error;
 
-    // endpoint 把 IP 和端口放在一起，字节序转换由 Asio 处理。
-    asio::ip::tcp::endpoint address(asio::ip::make_address(SERVER_IP), SERVER_PORT);
-
-    // acceptor 是专门用来监听和接受连接的类。
-    // address.protocol() 根据 127.0.0.1 这个 IPv4 地址选择 TCP/IPv4。
-    asio::ip::tcp::acceptor listenSocket(context);
-    listenSocket.open(address.protocol(), error);
+    server.listener.open(address.protocol(), error);
+    if (!error)
+        server.listener.bind(address, error);
+    if (!error)
+        server.listener.listen(asio::socket_base::max_listen_connections, error);
     if (error)
     {
-        cout << "创建监听 socket 失败，错误码：" << error.value() << endl;
+        printLine("服务器启动失败，错误码：" + to_string(error.value()));
+        printLine("请检查端口是否已被其他服务器占用。");
         return 1;
     }
 
-    // 2. 把监听 socket 绑定到服务器地址。
-    listenSocket.bind(address, error);
-    if (error)
-    {
-        cout << "绑定端口失败，错误码：" << error.value() << endl;
-        cout << "请检查是否已经运行了另一份服务器。" << endl;
-        // 提前返回时，局部 Asio 对象也会析构，自动释放它们管理的资源。
-        return 1;
-    }
+    printLine(string("服务器已启动：") + SERVER_IP + ":" + to_string(SERVER_PORT));
+    printLine("服务器持续运行，可连接多个客户端；在本窗口输入 /quit 关闭服务器。");
+    acceptNextClient(server);
 
-    // 3. 开始监听。参数 1 是等待连接队列长度的提示值。
-    listenSocket.listen(1, error);
-    if (error)
+    // 一个线程负责网络，当前线程负责键盘；等待网络时也能随时输入 /quit。
+    thread networkThread([&server] { server.context.run(); });
+    string command;
+    while (getline(cin, command))
     {
-        cout << "监听失败，错误码：" << error.value() << endl;
-        return 1;
-    }
-
-    cout << "服务器已启动：" << SERVER_IP << ":" << SERVER_PORT << endl;
-    cout << "正在等待客户端连接……" << endl;
-
-    // 4. accept() 会等待客户端连接，成功后把新连接交给 connection 管理。
-    // listenSocket 负责接待连接；connection 负责和已连接的客户端收发。
-    asio::ip::tcp::socket connection(context);
-    listenSocket.accept(connection, error);
-    if (error)
-    {
-        cout << "接受客户端连接失败，错误码：" << error.value() << endl;
-        return 1;
-    }
-
-    // 入门版只接待一个客户端，建立连接后不再监听新的连接。
-    // 这里只关闭监听器，不会关闭已经建立的 connection。
-    listenSocket.close(error);
-    if (error)
-    {
-        cout << "关闭监听 socket 失败，错误码：" << error.value() << endl;
-        return 1;
-    }
-    cout << "客户端已连接！" << endl;
-
-    // 5. 先接收一条消息，再回复一条；重复这个过程。
-    while (true)
-    {
-        string message;
-        if (!receiveLine(connection, message))
-        {
-            cout << "客户端连接已结束。" << endl;
+        if (command == "/quit")
             break;
-        }
-
-        cout << "客户端说：" << message << endl;
-        if (message == "quit")
-        {
-            sendLine(connection, "再见！");
-            break;
-        }
-
-        string reply;
-        if (message.size() > MAX_MESSAGE_BYTES)
-        {
-            reply = "消息太长，请缩短后再发送。";
-        }
-        else
-        {
-            reply = "收到：" + message;
-        }
-
-        if (!sendLine(connection, reply))
-        {
-            break;
-        }
+        printLine("服务器控制台只支持 /quit；客户端消息会在这里自动显示。");
     }
 
-    // 6. 返回 main()。connection 离开作用域时析构，自动关闭通信 socket。
-    // context 最先创建、最后销毁，保证网络对象清理时运行环境仍然存在。
+    // 把关闭操作交给网络线程，避免两个线程同时操作同一个 socket。
+    // 输入流被关闭（例如关闭输入管道）时，也执行这段清理。
+    asio::post(server.context, [&server]
+        {
+            asio::error_code ignored;
+            server.listener.close(ignored);
+            for (auto& entry : server.clients)
+                closeConnection(entry.second->socket);
+            server.context.stop();
+        });
+    networkThread.join(); // 等待网络线程结束，局部对象才可以安全销毁。
+    printLine("服务器已关闭。");
     return 0;
 }
