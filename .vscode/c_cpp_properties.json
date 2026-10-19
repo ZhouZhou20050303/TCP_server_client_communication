@@ -7,8 +7,12 @@
       "intelliSenseMode": "windows-msvc-x64",
       "cppStandard": "c++14",
       "windowsSdkVersion": "10.0.26100.0",
+      "defines": [
+        "_WIN32_WINNT=0x0601"
+      ],
       "includePath": [
-        "${workspaceFolder}/include"
+        "${workspaceFolder}/include",
+        "${workspaceFolder}/third_party/asio/include"
       ]
     }
   ]

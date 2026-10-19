@@ -6,26 +6,24 @@ using namespace std;
 // 由 main() 调用；客户端主动连接服务器，再根据用户输入发送消息。
 int runClient()
 {
-    // 1. 创建 TCP socket。
-    SOCKET connection = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (connection == INVALID_SOCKET)
-    {
-        cout << "创建 socket 失败。" << endl;
-        return 1;
-    }
+    // 1. io_context 为 Asio 对象提供运行环境，必须比 socket 活得更久。
+    // 所以先创建 context，再创建 connection。这里全用同步接口，无须调用 run()。
+    asio::io_context context;
+    asio::ip::tcp::socket connection(context);
+    asio::error_code error;
 
-    // 2. 填写要连接的服务器地址，IP 和端口必须与服务器一致。
-    sockaddr_in address = {};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(SERVER_PORT);
-    inet_pton(AF_INET, SERVER_IP, &address.sin_addr);
+    // 2. endpoint 保存 IP 和端口；make_address() 把 IP 字符串转成地址对象。
+    // 端口直接填 9000，字节序转换由 Asio 内部处理。
+    asio::ip::tcp::endpoint address(asio::ip::make_address(SERVER_IP), SERVER_PORT);
 
     // 3. connect() 主动发起连接，所以应先在另一个终端启动服务器。
     cout << "正在连接服务器……" << endl;
-    if (connect(connection, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR)
+    // connect() 会在需要时打开底层 socket，并尝试连接到 address。
+    connection.connect(address, error);
+    if (error)
     {
         cout << "连接失败，请先在另一个窗口启动服务器。" << endl;
-        closesocket(connection);
+        cout << "错误码：" << error.value() << endl;
         return 1;
     }
 
@@ -68,7 +66,7 @@ int runClient()
         }
     }
 
-    // 5. 关闭通信 socket，返回 main()。
-    closesocket(connection);
+    // 5. 返回 main()。connection 是局部对象，离开函数时会析构并自动关闭连接。
+    // 即使前面提前 return，这个自动清理过程也会发生。
     return 0;
 }
