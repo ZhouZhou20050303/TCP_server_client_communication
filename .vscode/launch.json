@@ -1,0 +1,17 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "TCP：运行程序",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/tcp_demo.exe",
+            "args": [],
+            "stopAtEntry": false,
+            "cwd": "${workspaceFolder}",
+            "environment": [],
+            "externalConsole": true,
+            "preLaunchTask": "TCP: 生成程序"
+        }
+    ]
+}
