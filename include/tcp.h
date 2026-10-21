@@ -6,8 +6,14 @@
 #include <functional>
 #include <string>
 
-const char SERVER_IP[] = "127.0.0.1";
+// 服务器监听本机所有 IPv4 网卡；0.0.0.0 不能作为客户端的目标地址。
+const char LISTEN_IP[] = "0.0.0.0";
+// mySever 是本程序内的服务器名称，输入它时使用下面的 CentOS 地址。
+// 这是程序内的名称映射，没有修改系统 DNS 或 hosts 文件。
+const char SERVER_NAME[] = "mySever";
+const char SERVER_IP[] = "192.168.88.128";
 const int SERVER_PORT = 9000;
+const int CONNECT_TIMEOUT_SECONDS = 5;
 const int MAX_MESSAGE_BYTES = 1000;
 const int MAX_RECEIVE_BYTES = 4096;
 const int MAX_PENDING_MESSAGES = 64;

@@ -35,10 +35,16 @@ void acceptNextClient(ServerState& server);
 int runServer()
 {
     ServerState server;
-    asio::ip::tcp::endpoint address(asio::ip::make_address(SERVER_IP), SERVER_PORT);
+    // 监听本机所有 IPv4 网卡，既能接收回环连接，也能接收另一台电脑的连接。
+    asio::ip::tcp::endpoint address(asio::ip::make_address(LISTEN_IP), SERVER_PORT);
     asio::error_code error;
 
     server.listener.open(address.protocol(), error);
+#ifndef _WIN32
+    // Linux 上允许服务器重启后重新绑定端口，避免旧连接的 TIME_WAIT 影响启动。
+    if (!error)
+        server.listener.set_option(asio::socket_base::reuse_address(true), error);
+#endif
     if (!error)
         server.listener.bind(address, error);
     if (!error)
@@ -50,7 +56,8 @@ int runServer()
         return 1;
     }
 
-    printLine(string("服务器已启动：") + SERVER_IP + ":" + to_string(SERVER_PORT));
+    printLine(string("服务器已启动：") + LISTEN_IP + ":" + to_string(SERVER_PORT));
+    printLine(string("服务器名称：") + SERVER_NAME + "；正在监听本机所有 IPv4 网卡。");
     printLine("服务器持续运行，可连接多个客户端；在本窗口输入 /quit 关闭服务器。");
     acceptNextClient(server);
 
@@ -128,6 +135,11 @@ void acceptNextClient(ServerState& server)
             {
                 server.clients[client->number] = client;
                 printLine("客户端 " + to_string(client->number) + " 已连接！");
+                // TCP 已经记录了对方地址，不需要客户端再发一条消息报告自己的 IP。
+                asio::error_code addressError;
+                auto peer = client->socket.remote_endpoint(addressError);
+                if (!addressError)
+                    printLine("客户端地址：" + peer.address().to_string() + ":" + to_string(peer.port()));
                 receiveFromClient(server, client);
             }
             else if (error != asio::error::operation_aborted)
@@ -140,4 +152,3 @@ void acceptNextClient(ServerState& server)
                 acceptNextClient(server);
         });
 }
-

@@ -7,13 +7,6 @@
     tcp.cpp    ：异步发送、接收一行文字和安全输出的公共函数。
     server.cpp ：服务器的连接和回复逻辑。
     client.cpp ：客户端的连接和输入逻辑。
-
-    服务器持续接待客户端；客户端断开不会关闭服务器。
-    两端在自己的窗口输入 /quit 退出；服务器关闭后客户端仍可输入和重连。
-    主线程读取键盘，另一个线程运行 context.run()，处理异步网络操作。
-    因为不会阻塞在网络等待上，所以等待连接、接收时也能输入 /quit。
-    src/include 是我们自己的代码，third_party/asio 是第三方库。
-    VS Code 打开外层 TCP 文件夹，F5 运行；双击 build/tcp_demo.exe 再开一个窗口。
 */
 
 #include "tcp.h"
