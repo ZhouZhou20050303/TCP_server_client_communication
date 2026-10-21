@@ -6,94 +6,31 @@
 
 using namespace std;
 
-// 匿名命名空间中的名字只在当前 CPP 中使用。
-namespace
+// 每个客户端有自己的连接、接收缓冲区和编号，彼此不会混用数据。
+struct ServerConnection
 {
-    // 每个客户端有自己的连接、接收缓冲区和编号，彼此不会混用数据。
-    struct ServerConnection
+    asio::ip::tcp::socket socket;
+    asio::streambuf receiveBuffer;
+    int number;
+
+    ServerConnection(asio::io_context& context, int clientNumber)
+        : socket(context), receiveBuffer(MAX_RECEIVE_BYTES + 1), number(clientNumber)
     {
-        asio::ip::tcp::socket socket;
-        asio::streambuf receiveBuffer;
-        int number;
-
-        ServerConnection(asio::io_context& context, int clientNumber)
-            : socket(context), receiveBuffer(MAX_RECEIVE_BYTES + 1), number(clientNumber)
-        {
-        }
-    };
-
-    struct ServerState
-    {
-        // 声明顺序决定析构顺序：context 最先创建、最后销毁。
-        asio::io_context context;
-        asio::ip::tcp::acceptor listener{context};
-        map<int, shared_ptr<ServerConnection>> clients;
-        int nextNumber = 1;
-    };
-
-    void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client);
-
-    void removeClient(ServerState& server, shared_ptr<ServerConnection> client)
-    {
-        closeConnection(client->socket);
-        server.clients.erase(client->number);
-        printLine("客户端 " + to_string(client->number) + " 已断开，服务器继续接收其他连接。");
     }
+};
 
-    void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
-    {
-        // 捕获 shared_ptr：即使客户端从 clients 表中移除，回调结束前对象仍然存在。
-        receiveLine(client->socket, client->receiveBuffer,
-            [&server, client](asio::error_code error, string message)
-            {
-                if (error)
-                {
-                    if (error == asio::error::not_found)
-                        printLine("客户端消息超过接收上限，关闭该连接。");
-                    removeClient(server, client);
-                    return;
-                }
+struct ServerState
+{
+    // 声明顺序决定析构顺序：context 最先创建、最后销毁。
+    asio::io_context context;
+    asio::ip::tcp::acceptor listener{context};
+    map<int, shared_ptr<ServerConnection>> clients;
+    int nextNumber = 1;
+};
 
-                printLine("客户端 " + to_string(client->number) + " 说：" + message);
-                string reply = message.size() > MAX_MESSAGE_BYTES
-                    ? "消息太长，请缩短后再发送。" : "收到：" + message;
-
-                // 先回复这一条，再接收下一条，保证同一连接的发送不会重叠。
-                // 别的客户端不需要等待这个客户端的读写完成。
-                sendLine(client->socket, reply,
-                    [&server, client](asio::error_code sendError)
-                    {
-                        if (sendError)
-                            removeClient(server, client);
-                        else
-                            receiveFromClient(server, client);
-                    });
-            });
-    }
-
-    void acceptNextClient(ServerState& server)
-    {
-        auto client = make_shared<ServerConnection>(server.context, server.nextNumber++);
-        server.listener.async_accept(client->socket,
-            [&server, client](asio::error_code error)
-            {
-                if (!error)
-                {
-                    server.clients[client->number] = client;
-                    printLine("客户端 " + to_string(client->number) + " 已连接！");
-                    receiveFromClient(server, client);
-                }
-                else if (error != asio::error::operation_aborted)
-                {
-                    printLine("接受连接失败，错误码：" + to_string(error.value()));
-                }
-
-                // 不关闭监听器：每接待一个客户端，都继续等待下一个。
-                if (server.listener.is_open())
-                    acceptNextClient(server);
-            });
-    }
-}
+void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client);
+void removeClient(ServerState& server, shared_ptr<ServerConnection> client);
+void acceptNextClient(ServerState& server);
 
 int runServer()
 {
@@ -141,3 +78,66 @@ int runServer()
     printLine("服务器已关闭。");
     return 0;
 }
+
+
+void removeClient(ServerState& server, shared_ptr<ServerConnection> client)
+{
+    closeConnection(client->socket);
+    server.clients.erase(client->number);
+    printLine("客户端 " + to_string(client->number) + " 已断开，服务器继续接收其他连接。");
+}
+
+void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
+{
+    // 捕获 shared_ptr：即使客户端从 clients 表中移除，回调结束前对象仍然存在。
+    receiveLine(client->socket, client->receiveBuffer,
+        [&server, client](asio::error_code error, string message)
+        {
+            if (error)
+            {
+                if (error == asio::error::not_found)
+                    printLine("客户端消息超过接收上限，关闭该连接。");
+                removeClient(server, client);
+                return;
+            }
+
+            printLine("客户端 " + to_string(client->number) + " 说：" + message);
+            string reply = message.size() > MAX_MESSAGE_BYTES
+                ? "消息太长，请缩短后再发送。" : "收到：" + message;
+
+            // 先回复这一条，再接收下一条，保证同一连接的发送不会重叠。
+            // 别的客户端不需要等待这个客户端的读写完成。
+            sendLine(client->socket, reply,
+                [&server, client](asio::error_code sendError)
+                {
+                    if (sendError)
+                        removeClient(server, client);
+                    else
+                        receiveFromClient(server, client);
+                });
+        });
+}
+
+void acceptNextClient(ServerState& server)
+{
+    auto client = make_shared<ServerConnection>(server.context, server.nextNumber++);
+    server.listener.async_accept(client->socket,
+        [&server, client](asio::error_code error)
+        {
+            if (!error)
+            {
+                server.clients[client->number] = client;
+                printLine("客户端 " + to_string(client->number) + " 已连接！");
+                receiveFromClient(server, client);
+            }
+            else if (error != asio::error::operation_aborted)
+            {
+                printLine("接受连接失败，错误码：" + to_string(error.value()));
+            }
+
+            // 不关闭监听器：每接待一个客户端，都继续等待下一个。
+            if (server.listener.is_open())
+                acceptNextClient(server);
+        });
+}
+
