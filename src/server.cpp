@@ -2,6 +2,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <thread>
 
 using namespace std;
@@ -30,6 +31,7 @@ struct ServerState
 
 void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client);
 void removeClient(ServerState& server, shared_ptr<ServerConnection> client);
+void quitClient(ServerState& server, int number);
 void acceptNextClient(ServerState& server);
 
 int runServer()
@@ -59,6 +61,7 @@ int runServer()
     printLine(string("服务器已启动：") + LISTEN_IP + ":" + to_string(SERVER_PORT));
     printLine(string("服务器名称：") + SERVER_NAME + "；正在监听本机所有 IPv4 网卡。");
     printLine("服务器持续运行，可连接多个客户端；在本窗口输入 /quit 关闭服务器。");
+    printLine("输入 /quit n 断开 n 号客户端，例如 /quit 2；其他客户端继续通信。");
     acceptNextClient(server);
 
     // 一个线程负责网络，当前线程负责键盘；等待网络时也能随时输入 /quit。
@@ -66,9 +69,27 @@ int runServer()
     string command;
     while (getline(cin, command))
     {
-        if (command == "/quit")
-            break;
-        printLine("服务器控制台只支持 /quit；客户端消息会在这里自动显示。");
+        // 把整行命令拆成操作名和编号，空格、制表符都可以作为分隔。
+        istringstream input(command);
+        string action;
+        input >> action;
+        if (action == "/quit")
+        {
+            input >> ws; // 跳过空白；后面没有内容时，表示关闭整个服务器。
+            if (input.eof())
+                break;
+
+            int number;
+            string extra;
+            // 编号必须是正整数，而且后面不能再带其他参数。
+            if ((input >> number) && number > 0 && !(input >> extra))
+            {
+                // clients 和 socket 都由网络线程操作；按值捕获本次输入的编号。
+                asio::post(server.context, [&server, number] { quitClient(server, number); });
+                continue;
+            }
+        }
+        printLine("命令格式：/quit 关闭服务器；/quit n 断开 n 号客户端。");
     }
 
     // 把关闭操作交给网络线程，避免两个线程同时操作同一个 socket。
@@ -89,9 +110,23 @@ int runServer()
 
 void removeClient(ServerState& server, shared_ptr<ServerConnection> client)
 {
+    // 主动关闭后，原来的异步操作可能再回调一次；同一连接只清理、提示一次。
+    if (server.clients.erase(client->number) == 0)
+        return;
     closeConnection(client->socket);
-    server.clients.erase(client->number);
     printLine("客户端 " + to_string(client->number) + " 已断开，服务器继续接收其他连接。");
+}
+
+void quitClient(ServerState& server, int number)
+{
+    // find() 只查找已有编号，不会因为编号不存在而插入新元素。
+    auto found = server.clients.find(number);
+    if (found == server.clients.end())
+    {
+        printLine("客户端 " + to_string(number) + " 当前未连接。");
+        return;
+    }
+    removeClient(server, found->second);
 }
 
 void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
@@ -100,6 +135,9 @@ void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
     receiveLine(client->socket, client->receiveBuffer,
         [&server, client](asio::error_code error, string message)
         {
+            // /quit n 已经关闭该连接时，忽略随后到达的旧回调。
+            if (!client->socket.is_open())
+                return;
             if (error)
             {
                 if (error == asio::error::not_found)
@@ -117,6 +155,8 @@ void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
             sendLine(client->socket, reply,
                 [&server, client](asio::error_code sendError)
                 {
+                    if (!client->socket.is_open())
+                        return;
                     if (sendError)
                         removeClient(server, client);
                     else

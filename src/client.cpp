@@ -90,8 +90,7 @@ int runClient()
 
 bool inputServerAddress(ClientState& client)
 {
-    printLine(string("服务器名称：") + SERVER_NAME + "，对应 IP：" + SERVER_IP);
-    printLine("本机两个窗口测试时输入 127.0.0.1；连接其他服务器时输入它的 IP 。");
+    printLine( string(" Centos 服务器名称 Mysever ，对应 IP：") +  SERVER_IP);
     string addressText;
     while (true)
     {
