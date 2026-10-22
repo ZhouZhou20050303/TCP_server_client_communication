@@ -91,6 +91,7 @@ int runClient()
 bool inputServerAddress(ClientState& client)
 {
     printLine( string(" Centos 服务器名称 Mysever ，对应 IP：") +  SERVER_IP);
+    printLine( " Windows 服务器名称 win_test ，对应 IP：127.0.0.1");
     string addressText;
     while (true)
     {
@@ -103,6 +104,8 @@ bool inputServerAddress(ClientState& client)
         // 这里只识别我们约定的名称；其他输入按 IPv4 地址处理。
         if (addressText == SERVER_NAME)
             addressText = SERVER_IP;
+        else if(addressText == SERVER_NAME)
+            addressText = "127.0.0.1";
 
         asio::error_code error;
         auto address = asio::ip::make_address_v4(addressText, error);

@@ -58,9 +58,14 @@ int runServer()
         return 1;
     }
 
-    printLine(string("服务器已启动：") + LISTEN_IP + ":" + to_string(SERVER_PORT));
-    printLine(string("服务器名称：") + SERVER_NAME + "；正在监听本机所有 IPv4 网卡。");
-    printLine("服务器持续运行，可连接多个客户端；在本窗口输入 /quit 关闭服务器。");
+    string myIP;
+    getLocalIP (myIP);
+    printLine(string("服务器已启动：") + myIP + ":" + to_string(SERVER_PORT));
+    if (myIP=="192.168.88.128")
+        printLine(string("服务器名称：") + SERVER_NAME + "；正在监听本机所有 IPv4 网卡。");
+    else
+        printLine(string("服务器名称：") + SERVER_NAME2 + "；正在监听本机所有 IPv4 网卡。");
+    printLine("在本窗口输入 /quit 关闭服务器。");
     printLine("输入 /quit n 断开 n 号客户端，例如 /quit 2；其他客户端继续通信。");
     acceptNextClient(server);
 

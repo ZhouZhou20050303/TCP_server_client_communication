@@ -39,6 +39,7 @@
         "../src/tcp.cpp",
         "../src/server.cpp",
         "../src/client.cpp",
+        "../src/local_ip.cpp",
         "/I../include",
         "/I../third_party/asio/include",
         "/Fe:tcp_demo.exe",
