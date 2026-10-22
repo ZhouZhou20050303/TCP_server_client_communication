@@ -1,4 +1,5 @@
 #include "tcp.h"
+#include <deque>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -7,11 +8,13 @@
 
 using namespace std;
 
-// 每个客户端有自己的连接、接收缓冲区和编号，彼此不会混用数据。
+// 每个客户端有自己的连接、接收缓冲区、发送队列和编号，彼此不会混用数据。
 struct ServerConnection
 {
     asio::ip::tcp::socket socket;
     asio::streambuf receiveBuffer;
+    // 服务器回显和其他客户端转来的消息，都放入这个队列，依次发送。
+    deque<string> pendingMessages;
     int number;
 
     ServerConnection(asio::io_context& context, int clientNumber)
@@ -32,6 +35,9 @@ struct ServerState
 void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client);
 void removeClient(ServerState& server, shared_ptr<ServerConnection> client);
 void quitClient(ServerState& server, int number);
+void sendNextToClient(ServerState& server, shared_ptr<ServerConnection> client);
+bool sendToClient(ServerState& server, shared_ptr<ServerConnection> client, const string& message);
+void handleClientMessage(ServerState& server, shared_ptr<ServerConnection> client, const string& message);
 void acceptNextClient(ServerState& server);
 
 int runServer()
@@ -134,6 +140,98 @@ void quitClient(ServerState& server, int number)
     removeClient(server, found->second);
 }
 
+void sendNextToClient(ServerState& server, shared_ptr<ServerConnection> client)
+{
+    if (!client->socket.is_open() || client->pendingMessages.empty())
+        return;
+
+    // 每次只发送队首的一条。发送完成后，才能开始发送下一条。
+    sendLine(client->socket, client->pendingMessages.front(),
+        [&server, client](asio::error_code error)
+        {
+            if (!client->socket.is_open())
+                return;
+            if (error)
+            {
+                removeClient(server, client);
+                return;
+            }
+            client->pendingMessages.pop_front();
+            if (!client->pendingMessages.empty())
+                sendNextToClient(server, client);
+        });
+}
+
+bool sendToClient(ServerState& server, shared_ptr<ServerConnection> client, const string& message)
+{
+    if (!client->socket.is_open())
+        return false;
+    if (client->pendingMessages.size() >= MAX_PENDING_MESSAGES)
+    {
+        printLine("客户端 " + to_string(client->number) + " 待发送消息较多，本条未加入队列。");
+        return false;
+    }
+
+    client->pendingMessages.push_back(message);
+    // 原来的队列为空，才需要在这里启动发送；否则由上一次发送的回调继续处理。
+    if (client->pendingMessages.size() == 1)
+        sendNextToClient(server, client);
+    return true; // 只表示加入了发送队列，不代表对方已经收到或阅读。
+}
+
+void handleClientMessage(ServerState& server, shared_ptr<ServerConnection> client, const string& message)
+{
+    if (message.size() > MAX_MESSAGE_BYTES)
+    {
+        sendToClient(server, client, "消息太长，请缩短后再发送。");
+        return;
+    }
+
+    istringstream input(message);
+    string action;
+    input >> action;
+    if (action != "/send")
+    {
+        // 普通文字保留原来的回显功能；客户端发来的 /quit n 也不会关闭别人。
+        sendToClient(server, client, "收到：" + message);
+        return;
+    }
+
+    // 例如 /send 2 你好：先取编号，再把这一行剩下的文字作为消息内容。
+    string numberText;
+    input >> numberText;
+    istringstream numberInput(numberText);
+    int number;
+    string extra;
+    string text;
+    getline(input >> ws, text);
+    // 编号必须完整地表示一个正整数，不能写成 2abc、2.5，也不能超过 int 范围。
+    if (!(numberInput >> number) || number <= 0 || (numberInput >> extra) || text.empty())
+    {
+        sendToClient(server, client, "命令格式：/send 编号 消息内容，例如 /send 2 你好。");
+        return;
+    }
+
+    // clients 保存服务器与各个客户端的连接，find() 根据接收方编号查找连接。
+    auto found = server.clients.find(number);
+    if (found == server.clients.end())
+    {
+        sendToClient(server, client, to_string(number) + " 号客户端不在线。");
+        return;
+    }
+
+    // client 是发送方，found->second 是接收方；它们通常是两个不同的连接。
+    // 发送方编号由服务器从连接中取得，不使用客户端自己填写的身份。
+    string forwarded = to_string(client->number) + " 号客户端：" + text;
+    if (!sendToClient(server, found->second, forwarded))
+    {
+        sendToClient(server, client, "转发失败：" + to_string(number)
+            + " 号客户端暂时无法接收，本条消息未加入发送队列。");
+        return;
+    }
+    sendToClient(server, client, "已加入发往 " + to_string(number) + " 号客户端的发送队列。");
+}
+
 void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
 {
     // 捕获 shared_ptr：即使客户端从 clients 表中移除，回调结束前对象仍然存在。
@@ -152,21 +250,12 @@ void receiveFromClient(ServerState& server, shared_ptr<ServerConnection> client)
             }
 
             printLine("客户端 " + to_string(client->number) + " 说：" + message);
-            string reply = message.size() > MAX_MESSAGE_BYTES
-                ? "消息太长，请缩短后再发送。" : "收到：" + message;
+            handleClientMessage(server, client, message);
 
-            // 先回复这一条，再接收下一条，保证同一连接的发送不会重叠。
-            // 别的客户端不需要等待这个客户端的读写完成。
-            sendLine(client->socket, reply,
-                [&server, client](asio::error_code sendError)
-                {
-                    if (!client->socket.is_open())
-                        return;
-                    if (sendError)
-                        removeClient(server, client);
-                    else
-                        receiveFromClient(server, client);
-                });
+            // 发送由每个连接的队列负责，接收可以继续等待下一条消息。
+            // 同一个 socket 可以同时接收和发送，但不能同时启动两次发送。
+            if (client->socket.is_open())
+                receiveFromClient(server, client);
         });
 }
 
@@ -185,6 +274,9 @@ void acceptNextClient(ServerState& server)
                 auto peer = client->socket.remote_endpoint(addressError);
                 if (!addressError)
                     printLine("客户端地址：" + peer.address().to_string() + ":" + to_string(peer.port()));
+                // 把服务器分配的编号告诉客户端，方便其他客户端给它发消息。
+                sendToClient(server, client, "你的客户端编号是 " + to_string(client->number)
+                    + "，断开重连后会获得新编号。");
                 receiveFromClient(server, client);
             }
             else if (error != asio::error::operation_aborted)

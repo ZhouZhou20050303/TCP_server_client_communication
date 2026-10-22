@@ -57,6 +57,9 @@ int runClient()
     thread networkThread([&client] { client.context.run(); });
 
     printLine("客户端已启动：随时输入文字，输入 /quit 退出。");
+    printLine("输入 /send n 消息内容 发给 n 号客户端，例如 /send 2 你好。");
+    printLine("普通文字由服务器回显；整行输入（包括 /send 和编号）最多 "
+        + to_string(MAX_MESSAGE_BYTES) + " 字节。");
     string message;
     while (getline(cin, message))
     {
@@ -104,7 +107,7 @@ bool inputServerAddress(ClientState& client)
         // 这里只识别我们约定的名称；其他输入按 IPv4 地址处理。
         if (addressText == SERVER_NAME)
             addressText = SERVER_IP;
-        else if(addressText == SERVER_NAME)
+        else if(addressText == SERVER_NAME2)
             addressText = "127.0.0.1";
 
         asio::error_code error;
@@ -149,7 +152,8 @@ void receiveReply(ClientState& client, shared_ptr<ClientConnection> connection)
                 disconnect(client, connection, "服务器连接已断开。");
                 return;
             }
-            printLine("服务器回复：" + reply);
+            // 收到的可能是服务器提示，也可能是其他客户端经服务器转来的消息。
+            printLine("服务器消息：" + reply);
             receiveReply(client, connection); // 持续接收回复，不占用键盘输入线程。
         });
 }
